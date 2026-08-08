@@ -75,6 +75,15 @@ pub struct Metrics {
     /// Number of connections closed (only handshaked connections are counted).
     pub num_conns_closed: Counter,
 
+    /// Number of path-open addresses admitted to the bounded retry queue.
+    pub pending_open_path_enqueued: Counter,
+    /// Number of duplicate path-open retries suppressed.
+    pub pending_open_path_deduplicated: Counter,
+    /// Number of path-open retries shed because the bounded queue was full.
+    pub pending_open_path_dropped: Counter,
+    /// Number of scheduled path-open retry batches executed.
+    pub pending_open_path_retry_batches: Counter,
+
     /// Number of IP transport paths opened.
     pub transport_ip_paths_added: Counter,
     /// Number of IP transport paths closed.

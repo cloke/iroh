@@ -64,6 +64,15 @@ const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
 /// Even if we have some non-relay route that works.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Initial delay before retrying a path open blocked on path IDs or connection IDs.
+const OPEN_PATH_RETRY_INITIAL: Duration = Duration::from_millis(333);
+
+/// Maximum delay between path-open retries during persistent exhaustion.
+const OPEN_PATH_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// Maximum number of paths waiting for another open attempt.
+const MAX_PENDING_OPEN_PATHS: usize = 64;
+
 /// The time after which an idle [`RemoteStateActor`] stops.
 ///
 /// The actor only enters the idle state if no connections are active and no inbox senders exist
@@ -154,8 +163,8 @@ struct State {
     selected_path: Option<transports::FourTuple>,
     /// Time at which we should schedule the next holepunch attempt.
     scheduled_holepunch: Option<Instant>,
-    /// When to next attempt opening paths in [`Self::pending_open_paths`].
-    scheduled_open_path: Option<Instant>,
+    /// Bounded retry schedule for [`Self::pending_open_paths`].
+    open_path_retry: OpenPathRetrySchedule,
     /// Paths which we still need to open.
     ///
     /// They failed to open because we did not have enough CIDs issued by the remote.
@@ -197,7 +206,7 @@ impl RemoteStateActor {
                 last_holepunch: None,
                 selected_path: Default::default(),
                 scheduled_holepunch: None,
-                scheduled_open_path: None,
+                open_path_retry: OpenPathRetrySchedule::default(),
                 pending_open_paths: VecDeque::new(),
                 address_lookup_stream: None,
                 path_selector,
@@ -253,7 +262,7 @@ impl RemoteStateActor {
         n0_future::pin!(check_connections);
 
         loop {
-            let scheduled_path_open = match self.state.scheduled_open_path {
+            let scheduled_path_open = match self.state.open_path_retry.deadline() {
                 Some(when) => MaybeFuture::Some(time::sleep_until(when)),
                 None => MaybeFuture::None,
             };
@@ -303,11 +312,16 @@ impl RemoteStateActor {
                 }
                 _ = &mut scheduled_path_open => {
                     trace!("triggering scheduled path_open");
-                    self.state.scheduled_open_path = None;
+                    self.state.open_path_retry.begin_batch();
+                    self.state.metrics.pending_open_path_retry_batches.inc();
                     let mut addrs = std::mem::take(&mut self.state.pending_open_paths);
                     while let Some(addr) = addrs.pop_front() {
                         self.open_path_on_all_conns(&addr);
                     }
+                    self.state.open_path_retry.finish_batch(
+                        !self.state.pending_open_paths.is_empty(),
+                        Instant::now(),
+                    );
                 }
                 _ = &mut scheduled_hp => {
                     trace!("triggering scheduled holepunching");
@@ -1057,10 +1071,24 @@ impl State {
                 match ret {
                     Some(Err(PathError::RemoteCidsExhausted))
                     | Some(Err(PathError::MaxPathIdReached)) => {
-                        self.scheduled_open_path =
-                            Some(Instant::now() + Duration::from_millis(333));
-                        self.pending_open_paths.push_back(open_addr.clone());
-                        trace!(?open_addr, ?ret, "scheduling open_path");
+                        match enqueue_pending_open_path(
+                            &mut self.pending_open_paths,
+                            open_addr.clone(),
+                            self.selected_path.as_ref(),
+                        ) {
+                            PendingOpenPathEnqueue::Enqueued { dropped } => {
+                                self.metrics.pending_open_path_enqueued.inc();
+                                if dropped.is_some() {
+                                    self.metrics.pending_open_path_dropped.inc();
+                                }
+                                self.open_path_retry.schedule_if_needed(Instant::now());
+                                trace!(?open_addr, ?ret, ?dropped, "scheduling open_path");
+                            }
+                            PendingOpenPathEnqueue::Duplicate => {
+                                self.metrics.pending_open_path_deduplicated.inc();
+                                trace!(?open_addr, ?ret, "open_path already scheduled");
+                            }
+                        }
                     }
                     _ => warn!(?ret, "Opening path failed"),
                 }
@@ -1478,6 +1506,75 @@ fn now_or_never<T, F: Future<Output = T>>(fut: F) -> Option<T> {
     }
 }
 
+#[derive(Debug)]
+struct OpenPathRetrySchedule {
+    deadline: Option<Instant>,
+    delay: Duration,
+}
+
+impl Default for OpenPathRetrySchedule {
+    fn default() -> Self {
+        Self {
+            deadline: None,
+            delay: OPEN_PATH_RETRY_INITIAL,
+        }
+    }
+}
+
+impl OpenPathRetrySchedule {
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn schedule_if_needed(&mut self, now: Instant) {
+        self.deadline.get_or_insert(now + self.delay);
+    }
+
+    fn begin_batch(&mut self) {
+        self.deadline = None;
+    }
+
+    fn finish_batch(&mut self, has_pending_paths: bool, now: Instant) {
+        if has_pending_paths {
+            self.delay = std::cmp::min(self.delay.saturating_mul(2), OPEN_PATH_RETRY_MAX);
+            self.deadline = Some(now + self.delay);
+        } else {
+            self.delay = OPEN_PATH_RETRY_INITIAL;
+            self.deadline = None;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingOpenPathEnqueue {
+    Enqueued {
+        dropped: Option<transports::FourTuple>,
+    },
+    Duplicate,
+}
+
+fn enqueue_pending_open_path(
+    pending_paths: &mut VecDeque<transports::FourTuple>,
+    addr: transports::FourTuple,
+    selected_path: Option<&transports::FourTuple>,
+) -> PendingOpenPathEnqueue {
+    if pending_paths.contains(&addr) {
+        return PendingOpenPathEnqueue::Duplicate;
+    }
+
+    let dropped = (pending_paths.len() >= MAX_PENDING_OPEN_PATHS)
+        .then(|| {
+            let drop_index = pending_paths
+                .iter()
+                .position(|pending| Some(pending) != selected_path)
+                .unwrap_or(0);
+            pending_paths.remove(drop_index)
+        })
+        .flatten();
+    pending_paths.push_back(addr);
+    PendingOpenPathEnqueue::Enqueued { dropped }
+}
+
 /// Future that resolves to the `conn_id` once a connection is closed.
 ///
 /// This uses [`noq::Connection::on_closed`], which does not keep the connection alive
@@ -1526,5 +1623,135 @@ async fn maybe_next<S: Stream + Unpin>(maybe_stream: Option<&mut S>) -> Option<O
     match maybe_stream {
         None => None,
         Some(s) => Some(s.next().await),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip_tuple(port: u16) -> transports::FourTuple {
+        transports::FourTuple::from_remote(transports::Addr::Ip(SocketAddr::from((
+            [127, 0, 0, 1],
+            port,
+        ))))
+    }
+
+    #[test]
+    fn pending_open_paths_are_deduplicated_and_capped() {
+        let mut pending_paths = VecDeque::new();
+        let first = ip_tuple(1000);
+
+        assert_eq!(
+            enqueue_pending_open_path(&mut pending_paths, first.clone(), None),
+            PendingOpenPathEnqueue::Enqueued { dropped: None }
+        );
+        assert_eq!(
+            enqueue_pending_open_path(&mut pending_paths, first.clone(), None,),
+            PendingOpenPathEnqueue::Duplicate
+        );
+
+        assert_eq!(pending_paths.len(), 1);
+        assert_eq!(pending_paths.front(), Some(&first));
+
+        for offset in 1..=MAX_PENDING_OPEN_PATHS + 5 {
+            assert!(matches!(
+                enqueue_pending_open_path(&mut pending_paths, ip_tuple(1000 + offset as u16), None,),
+                PendingOpenPathEnqueue::Enqueued { .. }
+            ));
+        }
+
+        assert_eq!(pending_paths.len(), MAX_PENDING_OPEN_PATHS);
+        assert!(!pending_paths.contains(&first));
+        assert_eq!(
+            pending_paths.back(),
+            Some(&ip_tuple(1000 + MAX_PENDING_OPEN_PATHS as u16 + 5))
+        );
+
+        let duplicate = pending_paths[10].clone();
+        let before_duplicate = pending_paths.clone();
+        assert_eq!(
+            enqueue_pending_open_path(&mut pending_paths, duplicate, None),
+            PendingOpenPathEnqueue::Duplicate
+        );
+
+        assert_eq!(pending_paths, before_duplicate);
+
+        pending_paths.pop_front();
+        assert!(matches!(
+            enqueue_pending_open_path(&mut pending_paths, first.clone(), None),
+            PendingOpenPathEnqueue::Enqueued { .. }
+        ));
+
+        assert_eq!(pending_paths.len(), MAX_PENDING_OPEN_PATHS);
+        assert_eq!(pending_paths.back(), Some(&first));
+    }
+
+    #[test]
+    fn pending_open_paths_do_not_multiply_across_connections() {
+        const CONNECTION_COUNT: usize = 8;
+        const RETRY_CYCLES: usize = 10_000;
+
+        let mut pending_paths = VecDeque::from([ip_tuple(1000)]);
+        for _ in 0..RETRY_CYCLES {
+            let mut retry_batch = std::mem::take(&mut pending_paths);
+            while let Some(addr) = retry_batch.pop_front() {
+                for _ in 0..CONNECTION_COUNT {
+                    enqueue_pending_open_path(&mut pending_paths, addr.clone(), None);
+                }
+            }
+            assert_eq!(pending_paths.len(), 1);
+        }
+    }
+
+    #[test]
+    fn pending_open_paths_preserve_selected_path_at_capacity() {
+        let selected = ip_tuple(1000);
+        let mut pending_paths = (0..MAX_PENDING_OPEN_PATHS)
+            .map(|offset| ip_tuple(1000 + offset as u16))
+            .collect::<VecDeque<_>>();
+
+        let outcome =
+            enqueue_pending_open_path(&mut pending_paths, ip_tuple(2000), Some(&selected));
+
+        assert!(matches!(
+            outcome,
+            PendingOpenPathEnqueue::Enqueued { dropped: Some(_) }
+        ));
+        assert_eq!(pending_paths.len(), MAX_PENDING_OPEN_PATHS);
+        assert!(pending_paths.contains(&selected));
+    }
+
+    #[test]
+    fn open_path_retry_schedule_does_not_postpone_existing_deadline() {
+        let now = Instant::now();
+        let mut schedule = OpenPathRetrySchedule::default();
+
+        schedule.schedule_if_needed(now);
+        let original_deadline = schedule.deadline();
+        schedule.schedule_if_needed(now + Duration::from_millis(100));
+
+        assert_eq!(schedule.deadline(), original_deadline);
+        assert_eq!(original_deadline, Some(now + OPEN_PATH_RETRY_INITIAL));
+    }
+
+    #[test]
+    fn open_path_retry_schedule_backs_off_and_resets() {
+        let now = Instant::now();
+        let mut schedule = OpenPathRetrySchedule::default();
+
+        schedule.schedule_if_needed(now);
+        for _ in 0..10 {
+            schedule.begin_batch();
+            schedule.finish_batch(true, now);
+        }
+
+        assert_eq!(schedule.delay, OPEN_PATH_RETRY_MAX);
+        assert_eq!(schedule.deadline(), Some(now + OPEN_PATH_RETRY_MAX));
+
+        schedule.begin_batch();
+        schedule.finish_batch(false, now);
+        assert_eq!(schedule.delay, OPEN_PATH_RETRY_INITIAL);
+        assert_eq!(schedule.deadline(), None);
     }
 }
